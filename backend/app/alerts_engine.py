@@ -41,6 +41,9 @@ def build_eval_context(market_data: dict, holding: dict = None) -> dict:
         "price_gain_pct": price_gain_pct,
     }
 
+# Security note: eval() is used here for simplicity in a personal-use app.
+# In a production multi-user environment, this would be replaced with
+# a safe expression evaluator such as `simpleeval`.
 
 def evaluate_condition(condition: str, context: dict) -> bool:
     """

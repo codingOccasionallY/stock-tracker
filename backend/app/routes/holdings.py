@@ -1,11 +1,12 @@
 # routes/holdings.py — CRUD endpoints for stock holdings + portfolio P&L
 
-from app.data_fetcher import get_current_price, get_price_history
 from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel, validator
 from app.database import get_connection
-from app.data_fetcher import get_current_price
+from app.data_fetcher import get_current_price, get_price_history
 from app.pnl import calculate_holding_pnl, calculate_portfolio_pnl, consolidate_holdings
+import os
+import requests as http_requests
 
 router = APIRouter(prefix="/holdings", tags=["Holdings"])
 
@@ -16,10 +17,26 @@ class HoldingCreate(BaseModel):
     buy_price: float
     buy_date:  str
 
+    @validator('quantity')
+    def quantity_must_be_positive(cls, v):
+        if v <= 0:
+            raise ValueError('Quantity must be greater than zero')
+        return v
+
+    @validator('buy_price')
+    def buy_price_must_be_positive(cls, v):
+        if v <= 0:
+            raise ValueError('Buy price must be greater than zero')
+        return v
+
+    @validator('ticker')
+    def ticker_must_be_valid(cls, v):
+        if not v.strip():
+            raise ValueError('Ticker cannot be empty')
+        return v.upper().strip()
+
 
 # GET /holdings/
-# Fetches all raw lots from DB, consolidates by ticker,
-# then calculates live P&L on each consolidated position
 @router.get("/")
 def get_holdings():
     conn   = get_connection()
@@ -37,7 +54,6 @@ def get_holdings():
     if not rows:
         return {"holdings": [], "portfolio": {}}
 
-    # Step 1 — Convert DB rows to plain dicts
     raw_lots = [
         {
             "id":        row["id"],
@@ -49,10 +65,8 @@ def get_holdings():
         for row in rows
     ]
 
-    # Step 2 — Consolidate individual lots into one position per ticker
     consolidated = consolidate_holdings(raw_lots)
 
-    # Step 3 — For each consolidated position, fetch live price and calculate P&L
     calculated = []
     for position in consolidated:
         try:
@@ -65,7 +79,6 @@ def get_holdings():
                 current_price = current_price,
                 num_lots      = position["num_lots"]
             )
-            # Attach lot_ids so frontend can request deletion of specific lots
             pnl["lot_ids"] = position["lot_ids"]
             calculated.append(pnl)
         except Exception as e:
@@ -85,11 +98,8 @@ def get_holdings():
 
 
 # POST /holdings/
-# Adds a new purchase lot — always stored as individual rows
 @router.post("/")
 def add_holding(holding: HoldingCreate):
-    # Validate the ticker exists in yfinance before saving
-    # This prevents broken rows from invalid tickers
     try:
         price = get_current_price(holding.ticker.upper())
         if price is None:
@@ -128,8 +138,8 @@ def add_holding(holding: HoldingCreate):
         "ticker":  holding.ticker.upper()
     }
 
-# DELETE /holdings/{id}
-# Deletes a specific purchase lot by its database ID
+
+# DELETE /holdings/{holding_id}
 @router.delete("/{holding_id}")
 def delete_holding(holding_id: int):
     conn   = get_connection()
@@ -148,9 +158,8 @@ def delete_holding(holding_id: int):
 
     return {"message": f"Holding {holding_id} deleted successfully"}
 
+
 # GET /holdings/{ticker}/history
-# Returns daily closing prices for charting
-# Query parameter: period (default "90d") — e.g. "30d", "90d", "180d"
 @router.get("/{ticker}/history")
 def get_holding_history(ticker: str, period: str = "90d"):
     try:
@@ -162,3 +171,36 @@ def get_holding_history(ticker: str, period: str = "90d"):
         }
     except ValueError as e:
         raise HTTPException(status_code=404, detail=str(e))
+
+
+# GET /holdings/exchange-rates
+@router.get("/exchange-rates")
+def get_exchange_rates():
+    try:
+        api_key = os.getenv("EXCHANGE_RATE_API_KEY")
+        url = f"https://v6.exchangerate-api.com/v6/{api_key}/latest/USD"
+        response = http_requests.get(url, timeout=5)
+        data = response.json()
+
+        if data.get("result") != "success":
+            raise HTTPException(status_code=502, detail="Exchange rate fetch failed")
+
+        rates = data["conversion_rates"]
+        return {
+            "base":  "USD",
+            "rates": {
+                "USD": 1.0,
+                "SGD": round(rates["SGD"], 4),
+                "MYR": round(rates["MYR"], 4)
+            }
+        }
+    except Exception as e:
+        return {
+            "base":  "USD",
+            "rates": {
+                "USD": 1.0,
+                "SGD": 1.34,
+                "MYR": 4.72
+            },
+            "fallback": True
+        }
